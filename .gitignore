@@ -162,5 +162,9 @@ crop_auto.py
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
+AGENTS.md
 
+# Local MNIST experiment script and machine-specific paths
+/examples/MNIST/playground.py
+/examples/MNIST/config_MNIST.py
 

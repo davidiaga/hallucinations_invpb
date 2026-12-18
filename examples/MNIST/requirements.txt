@@ -1,4 +1,5 @@
--e git+https://github.com/nm19000/AccuracyBounds.git@09f0bfd6cfed91aa4d5f4b536b67939d3a72e740#egg=accuracy_bounds
+# Install from the repository root to use the distance routines in src/.
+-e .
 matplotlib==3.5.1
 numpy==1.23.5
 opencv_python==4.7.0.68

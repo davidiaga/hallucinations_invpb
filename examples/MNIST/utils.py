@@ -1,3 +1,4 @@
+import math
 import numpy as np
 from tqdm import tqdm
 from multiprocessing import Pool, cpu_count
@@ -7,7 +8,9 @@ import torch
 from scipy.ndimage import gaussian_filter, binary_closing, label
 from skimage.measure import block_reduce
 from torch.utils.data import Dataset
-import cv2
+from functools import partial
+import torch.nn.functional as F
+from torchvision import transforms
 from typing import Optional
 from abc import ABC, abstractmethod
 
@@ -120,16 +123,37 @@ class MatrixOpCalculator:
         """
         return np.eye(range_basis.shape[0]) - range_basis.dot(range_basis.T)
 
-def downsample_gaussian_meanpool(x: np.ndarray, factor: int) -> np.ndarray:
-    """Downsamples a 2D array using Gaussian blur followed by mean pooling.
+def downsample_gaussian_meanpool(x, factor: int):
+    """Gaussian blur (sigma=factor) followed by mean pooling of a 2D image.
 
-    Args:
-        x: Input image of shape (H, W).
-        factor: Downsampling factor.
-
-    Returns:
-        Downsampled image of shape (H//factor, W//factor).
+    Tensor inputs use differentiable Torch operations, preserving dtype and
+    device. Array inputs retain the original NumPy/SciPy implementation.
+    Output shape is (ceil(H/factor), ceil(W/factor)); incomplete pooling
+    blocks are zero-padded, matching skimage.measure.block_reduce.
     """
+    if not isinstance(factor, int) or factor < 1:
+        raise ValueError("factor must be a positive integer")
+    if isinstance(x, torch.Tensor):
+        if x.ndim != 2 or not x.is_floating_point():
+            raise ValueError("Input must be a floating-point tensor of shape (H, W)")
+        radius = 4 * factor  # scipy.ndimage.gaussian_filter default truncate=4
+        offsets = torch.arange(-radius, radius + 1, dtype=x.dtype, device=x.device)
+        kernel = torch.exp(-0.5 * (offsets / factor) ** 2)
+        kernel = kernel / kernel.sum()
+
+        # SciPy's 'reflect' repeats the edge pixel (half-sample symmetry),
+        # unlike Torch's reflect padding. Indexing reproduces SciPy exactly.
+        def reflected_indices(length):
+            indices = torch.arange(-radius, length + radius, device=x.device) % (2 * length)
+            return torch.where(indices < length, indices, 2 * length - 1 - indices)
+
+        blurred = x.index_select(0, reflected_indices(x.shape[0]))[None, None]
+        blurred = F.conv2d(blurred, kernel.view(1, 1, -1, 1))
+        blurred = blurred.index_select(3, reflected_indices(x.shape[1]))
+        blurred = F.conv2d(blurred, kernel.view(1, 1, 1, -1))
+        blurred = F.pad(blurred, (0, (-x.shape[1]) % factor, 0, (-x.shape[0]) % factor))
+        return F.avg_pool2d(blurred, kernel_size=factor, stride=factor)[0, 0]
+
     if not isinstance(x, np.ndarray):
         x = np.array(x, dtype=float)
     else:
@@ -142,18 +166,104 @@ def downsample_gaussian_meanpool(x: np.ndarray, factor: int) -> np.ndarray:
     x_blur = gaussian_filter(x, sigma=sigma, mode='reflect')
     return block_reduce(x_blur, block_size=(factor, factor), func=np.mean)
 
-def DS_op_3_28_10(x: np.ndarray) -> np.ndarray:
+
+def DS_operator_formatrix(img, intermediate_op):
+    """Reflect-pad a normalized MNIST image before applying the LR operator."""
+    padded = F.pad(img.unsqueeze(0), (4, 4, 4, 4), mode="reflect").squeeze(0)
+    return intermediate_op(padded)
+
+
+def downsample_bilateral(img, output_size=(12, 12), sigma_color=0.5, sigma_spatial=1.5):
+    """Bilateral filtering followed by antialiased bilinear resizing.
+
+    Accepts a float tensor shaped (H, W) or (1, H, W), normally in [0, 1].
+    Preserves dtype, device and autograd history. The default
+    maps 28x28 MNIST images directly to 12x12, without padding.
+
+    sigma_color controls intensity similarity; sigma_spatial is in HR pixels.
+    The image-dependent bilateral weights make this operator nonlinear.
+    Uses exact Gaussian weights in Torch (no lookup tables or NumPy).
+    Differentiate this function directly on tensors; ToTensor in the dataset
+    transform is only for converting the original PIL images.
+    """
+    if img.ndim not in (2, 3) or (img.ndim == 3 and img.shape[0] != 1):
+        raise ValueError("Expected a grayscale tensor of shape (H, W) or (1, H, W)")
+    if sigma_color <= 0 or sigma_spatial <= 0:
+        raise ValueError("Bilateral filter sigmas must be positive")
+    if not img.is_floating_point():
+        raise ValueError("Input must be a floating-point tensor")
+    image = img.squeeze(0) if img.ndim == 3 else img
+    radius = max(2, math.ceil(3 * sigma_spatial))
+    if radius >= min(image.shape):
+        raise ValueError("Image dimensions must exceed the bilateral filter radius")
+    window_size = 2 * radius + 1
+    offsets = torch.arange(-radius, radius + 1, dtype=img.dtype, device=img.device)
+    squared_distance = offsets[:, None] ** 2 + offsets[None, :] ** 2
+    spatial_weights = torch.exp(-squared_distance / (2 * sigma_spatial**2)).reshape(1, -1, 1)
+
+    padded = F.pad(image[None, None], (radius,) * 4, mode="reflect")
+    neighbors = F.unfold(padded, kernel_size=window_size)
+    differences = neighbors - image.reshape(1, 1, -1)
+    weights = spatial_weights * torch.exp(-0.5 * (differences / sigma_color) ** 2)
+    filtered = ((weights * neighbors).sum(dim=1) / weights.sum(dim=1)).reshape(1, 1, *image.shape)
+    result = F.interpolate(
+        filtered, size=output_size, mode="bilinear", align_corners=False, antialias=True,
+    )[0, 0]
+    return result.unsqueeze(0) if img.ndim == 3 else result
+
+
+DS_for_matrix = partial(
+    DS_operator_formatrix, intermediate_op=partial(downsample_gaussian_meanpool, factor=3)
+)
+
+
+def poisson_noise(img, target_norm, *, n_samples=None, rng=None):
+    """Draw one noisy image or a stack of independent draws for the same image."""
+    img = torch.as_tensor(img)
+    shape = None if n_samples is None else (n_samples, *img.shape)
+    if target_norm == 0:
+        return img if shape is None else img.expand(shape)
+    shifted = (img - img.min() + 0.001).numpy()
+    alpha = target_norm**2 / (shifted.size * shifted.mean())
+    rng = np.random if rng is None else rng
+    counts = rng.poisson(shifted / alpha, size=shape)
+    return torch.from_numpy(counts * alpha) + img.min() - 0.001
+
+
+def gaussian_noise(img, target_norm):
+    img = torch.as_tensor(img)
+    return img + torch.randn_like(img) * (target_norm / img.numel()**0.5)
+
+
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,)),
+])
+transform_HR = transforms.Compose([transform, partial(torch.squeeze, dim=0)])
+transform_DS = transforms.Compose([transform_HR, DS_for_matrix])
+
+# Filter before normalization so sigma_color is expressed on the [0, 1] scale.
+DS_nonlinear = partial(downsample_bilateral, sigma_color=1.5, sigma_spatial=4)
+transform_DS_nonlinear = transforms.Compose([
+    transforms.ToTensor(),
+    DS_nonlinear,
+    transforms.Normalize((0.1307,), (0.3081,)),
+    partial(torch.squeeze, dim=0),
+])
+
+
+def DS_op_3_28_10(x):
     """Downsamples a 28x28 image by a factor of 3 using Gaussian mean pooling.
 
     Args:
-        x: Input image as a flattened array.
+        x: Input image as a flattened array or tensor.
 
     Returns:
-        Downsampled image as a flattened array.
+        Downsampled image of the same type, flattened. Tensors retain gradients.
     """
     x = x.reshape(28, 28)
     y = downsample_gaussian_meanpool(x, factor=3)
-    return np.asarray(y).flatten()
+    return y.flatten()
 
 class DistanceMetric(ABC):
     """Abstract base class for computing distance metrics between tensors.

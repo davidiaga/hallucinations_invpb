@@ -1,21 +1,48 @@
-from torch.utils.data import DataLoader
-import torch
-from model import VDSR
-import os
-from matplotlib import pyplot as plt
-from torch.utils.data import DataLoader, Subset
 import argparse
-import time
 import ast
+import os
+from pathlib import Path
+import sys
+import time
 
-from data import PairedMNIST, transform_HRDS
+import numpy as np
+import torch
+from matplotlib import pyplot as plt
+from torch.utils.data import DataLoader, Subset, TensorDataset
+
+if not __package__:  # Direct execution puts VDSR/ on the Python import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from examples.MNIST.models.VDSR.data import PairedMNIST, transform_HRDS, transform_HRDS_nonlinear
+from examples.MNIST.models.VDSR.model import VDSR
+from tqdm import tqdm
+
+# A fresh checkout has no machine-specific path configuration.
+MNIST_code_dir = Path(__file__).resolve().parents[2]
+MNIST_data_folder = MNIST_code_dir / "MNIST_data"
+if (MNIST_code_dir / "config_MNIST.py").is_file():
+    from examples.MNIST.config_MNIST import MNIST_data_folder, MNIST_code_dir
+
+
+def cache_pairs(dataset, batch_size, workers):
+    """Materialize deterministic MNIST pairs once, in subset order."""
+    shape = (len(dataset), 1, 28, 28)
+    inputs, targets = torch.empty(shape), torch.empty(shape)
+    offset = 0
+    for lr, hr in DataLoader(dataset, batch_size=batch_size, num_workers=workers):
+        end = offset + len(hr)
+        inputs[offset:end] = lr
+        targets[offset:end] = hr
+        offset = end
+    return TensorDataset(inputs, targets)
+
 
 def train_one_epoch(model, train_loader, optimizer, criterion, device):
     model.train()
     train_loss = 0.0
     i = 1
     
-    for lr_up_batch,hr_batch in train_loader:
+    for lr_up_batch,hr_batch in tqdm(train_loader, desc="Training"):
         batchsize = hr_batch.shape[0]
         
 
@@ -56,8 +83,6 @@ def validation_one_epoch(model, val_loader, criterion,device):
     val_loss /= len(val_loader.dataset)
     val_psnr /= len(val_loader.dataset)
 
-    # Step scheduler using validation loss
-    scheduler.step(val_loss)
     return val_loss, val_psnr
 
     
@@ -79,21 +104,30 @@ if __name__ == '__main__':
     parser.add_argument('--loss', type=str, default='l1',help='loss type')
     parser.add_argument('--n_epochs', type=int, default=300,help='number of epochs')
     parser.add_argument('--train_prop', type=float, default=0.7,help='Proportion training/val')
-    parser.add_argument('--save_dir', type=str, default='examples/MNIST/VDSR/ckp',help='save directory')
+    parser.add_argument('--data_dir', type=Path, default=MNIST_data_folder, help='MNIST data directory')
+    parser.add_argument('--ckp_name', type=Path, default='ckp', help='checkpoint run directory')
     parser.add_argument('--batch_size', type=int, default=16,help='Batch size')
     parser.add_argument('--n_filters', type=int, default=64,help='number of filters in the model')
     parser.add_argument('--n_resblocks', type=int, default=20,help='number of resblocks')
     parser.add_argument('--remove_digits',type = ast.literal_eval,default=[],help='Remove some numbers from the dataset')
     parser.add_argument('--noise_level', type=float, default=0.0,help='Noise level')
     parser.add_argument('--noise_type', type=str, default='None',help='noise type')
+    parser.add_argument('--non_linear', action='store_true', help='Use non linear degradation')
+    parser.add_argument('--num_workers', type=int, default=4, help='Number of workers for data loading')
+    parser.add_argument('--seed', type=int, help='Seed model initialization, shuffling and noise draws')
     args = parser.parse_args()
+
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
+        np.random.seed(args.seed)
 
     lr = args.lr
     loss = args.loss
     n_epochs = args.n_epochs
     train_proportion = args.train_prop
-    save_dir = args.save_dir
+    save_dir = Path(MNIST_code_dir) / 'models' / 'checkpoints' / 'VDSR' / args.ckp_name
     batch_size = args.batch_size
+
 
     num_filters= args.n_filters
     num_resblocks= args.n_resblocks
@@ -107,10 +141,13 @@ if __name__ == '__main__':
     assert noise_type in ['poisson', 'gauss', None], f'Noise type should be among "poisson", "gauss", None'
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cpu" and torch.backends.mps.is_available():
+        device = "mps"
+    print(f"Training device: {device}", flush=True)
     train_losses = []
     val_losses = []
     val_psnrs = []
-    best_psnr = 0.0
+    best_psnr = float("-inf")
     
     os.makedirs(save_dir, exist_ok=True)
     os.makedirs(os.path.join(save_dir, 'plots'), exist_ok=True)
@@ -119,8 +156,11 @@ if __name__ == '__main__':
     # DEFINE DATASET AND DLOADER
     
 
-    MNIST_folder = '/localhome/iaga_dv/Dokumente/MNIST_data'
-    MNIST_pair_ds = PairedMNIST(root = MNIST_folder,transform_Y= transform_HRDS(noise_type=noise_type, noise_level=noise_level),download=True)
+    MNIST_folder = args.data_dir
+    if args.non_linear:
+        MNIST_pair_ds = PairedMNIST(root = MNIST_folder,transform_Y= transform_HRDS_nonlinear(noise_type=noise_type, noise_level=noise_level),download=True)
+    else:
+        MNIST_pair_ds = PairedMNIST(root = MNIST_folder,transform_Y= transform_HRDS(noise_type=noise_type, noise_level=noise_level),download=True)
     n_img = len(MNIST_pair_ds)
 
     # For each digit get the indexes associated with that label
@@ -139,8 +179,15 @@ if __name__ == '__main__':
     MNIST_pair_ds_train = Subset(MNIST_pair_ds, list(set(range(int(train_proportion* n_img)))-set(idx_to_remove)) )
     MNIST_pair_ds_val = Subset(MNIST_pair_ds, list(set(range(int(train_proportion* n_img), n_img))- set(idx_to_remove)))
 
-    loader_train = DataLoader(MNIST_pair_ds_train, batch_size = batch_size, shuffle =True, num_workers=4, pin_memory=True)
-    loader_val = DataLoader(MNIST_pair_ds_val, batch_size = batch_size, shuffle =False, num_workers=4, pin_memory=True)
+    workers = args.num_workers
+    if args.non_linear and noise_level == 0 and n_epochs > 1:
+        print("Preparing noiseless bilateral image pairs once for all epochs", flush=True)
+        MNIST_pair_ds_train = cache_pairs(MNIST_pair_ds_train, batch_size, workers)
+        MNIST_pair_ds_val = cache_pairs(MNIST_pair_ds_val, batch_size, workers)
+        workers = 0  # Cached pairs only require indexing and stacking.
+
+    loader_train = DataLoader(MNIST_pair_ds_train, batch_size = batch_size, shuffle =True, num_workers=workers, pin_memory=(device == "cuda"))
+    loader_val = DataLoader(MNIST_pair_ds_val, batch_size = batch_size, shuffle =False, num_workers=workers, pin_memory=(device == "cuda"))
 
     model = VDSR(num_filters=num_filters, num_resblocks=num_resblocks).to(device)
 
@@ -158,7 +205,7 @@ if __name__ == '__main__':
         train_loss = train_one_epoch(model, loader_train, optimizer, criterion, device)
         val_loss, val_psnr = validation_one_epoch(model, loader_val, criterion, device)
 
-        #best_psnr = torch.tensor(val_psnrs).max()
+        scheduler.step(val_loss)
 
         train_losses.append(train_loss)
         val_losses.append(val_loss)
